@@ -50,6 +50,8 @@ To rebuild it, for example with another seed, run `wallpaper/build.sh [seed]`. I
 | Drag, scroll wheel, ← → | Scrub through the day |
 | ↑ ↓ | Time speed (1×, 20×, 120×, 600×) |
 | Space | Pause time |
+| M | Turn shoreline sound on / off (starts off) |
+| V | Cycle sound volume (medium, high, low) |
 | L | Follow your local clock |
 | A | Aurora on / off |
 | C | Clouds: clear, few, cloudy |
@@ -57,6 +59,10 @@ To rebuild it, for example with another seed, run `wallpaper/build.sh [seed]`. I
 | F | Fullscreen |
 | W | Get the Mac wallpaper |
 | H | Help panel (on touch screens, tap a line to use it) |
+
+On touch screens, tap **? Help / Sound** in the lower left, then **Sound**. Sound is optional and stays off until you enable it on each visit. Hiding the tab suspends it. Space holds the hour while the water, wildlife and their sounds continue.
+
+Web Audio makes the breeze, lapping water, night insects and passing sounds from scratch in `index.html`. There are no recordings, music tracks or downloads. Ripples sound closer near the bottom of the lake, and sky sounds follow the direction of the birds and shooting stars.
 
 ## URL options
 

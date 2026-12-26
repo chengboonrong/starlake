@@ -27,7 +27,7 @@
 </style>
 </head>
 <body>
-<canvas id="c" aria-label="Starlake: a living pixel-art lake under the stars"></canvas>
+<canvas id="c" aria-label="Starlake: a living pixel-art lake under the stars. M toggles sound, V changes volume, H opens help."></canvas>
 <div id="safe"></div>
 <script>
 'use strict';
@@ -478,12 +478,14 @@ function drawStars(P, t) {
   }
 }
 
-function spawnMeteor(x, y, big) {
+function spawnMeteor(x, y, big, tapped = false) {
   const dir = Math.random() < 0.5 ? -1 : 1, ang = 0.3 + Math.random() * 0.6, sp = 110 + Math.random() * 120;
-  meteors.push({
+  const m = {
     x, y, vx: Math.cos(ang) * sp * dir, vy: Math.sin(ang) * sp, age: 0,
     life: 0.45 + Math.random() * 0.6 + (big ? 0.4 : 0), len: 9 + Math.random() * 12 + (big ? 10 : 0), big,
-  });
+  };
+  meteors.push(m);
+  if (tapped || big) shore?.pass(x, m.vx, m.life, 'star', tapped);
 }
 function drawMeteors(P, dt) {
   const vis = Math.max(P.stars, 0.4);
@@ -641,10 +643,12 @@ function spawnFlock(x, y) {
   const dir = x === undefined ? (Math.random() < 0.5 ? 1 : -1) : x < W / 2 ? 1 : -1;
   const n = 3 + ((Math.random() * 5) | 0), m = [];
   for (let k = 0; k < n; k++) { const row = Math.ceil(k / 2), side = k % 2 ? 1 : -1; m.push({ ox: -dir * row * 4, oy: side * row * 2 }); }
-  flocks.push({
+  const f = {
     x: x === undefined ? (dir > 0 ? -10 : W + 10) : x, y: y === undefined ? HZ * (0.2 + Math.random() * 0.4) : y,
     dir, sp: 14 + Math.random() * 8, m, ph: Math.random() * 6,
-  });
+  };
+  flocks.push(f);
+  shore?.pass(f.x, dir * f.sp, 1.4, 'flock', x !== undefined);
 }
 function drawBirds(P, t, dt) {
   const c = mix(P.treeS, P.skyM, 0.15);
@@ -677,10 +681,11 @@ function drawMist(P, t) {
 }
 
 /* ───────────── water ───────────── */
-function addRipple(x, y, max) {
+function addRipple(x, y, max, kind = 'tap') {
   const fr = (y - HZ) / lakeH;
   ripples.push({ x, y, r: 0, max: max * (0.5 + fr), sp: 6 + max * 0.25, life: 1, sq: 0.18 + 0.32 * fr });
   if (ripples.length > 14) ripples.shift();
+  shore?.ripple(x, fr, kind);
 }
 
 function drawLake(P, t, dt, sun, moon) {
@@ -786,7 +791,7 @@ function drawBoat(P, t) {
       if (dd < 1 && (dx || dy)) dith(lampX + dx, lampY + dy, WARM, (1 - dd) ** 2 * 0.5 * lampOn, 4);
     }
   }
-  if (t > nextWake) { nextWake = t + 1.6; addRipple(bx + 1, wy, 7); }
+  if (t > nextWake) { nextWake = t + 1.6; addRipple(bx + 1, wy, 7, 'wake'); }
 }
 
 function drawReeds(P, t) {
@@ -803,6 +808,166 @@ function drawReeds(P, t) {
     }
   }
 }
+
+/* ───────────── shoreline ───────────── */
+// Original synthesis, no samples. Use our own random stream so listening never changes the scene.
+let shore = null, listening = false, volume = 1;
+const levels = ['LOW', 'MED', 'HIGH'];
+function makeShore(ac) {
+  const R = rng(seed ^ 0xac73), rate = 24000, turn = 2 * Math.PI;
+  const master = ac.createGain(), bank = ac.createBiquadFilter(), wet = ac.createGain();
+  master.gain.value = 0;
+  // Leave headroom even for a flurry of taps hard to one side.
+  const guard = ac.createWaveShaper();
+  guard.curve = Float32Array.from({ length: 1025 }, (_, i) => 0.65 * Math.tanh((i / 512 - 1) / 0.65));
+  master.connect(guard).connect(ac.destination);
+  // One dark return from the other bank, without feedback.
+  bank.frequency.value = 1100;
+  wet.gain.value = 0.16;
+  bank.connect(wet).connect(master);
+  const voices = new Set();
+  let echo, timer, air, lap, chirr, water = 0, sky = 0, side = -1;
+
+  function play(samples, pan, level, end = pan) {
+    const src = ac.createBufferSource(), p = ac.createStereoPanner(), now = ac.currentTime;
+    src.buffer = ac.createBuffer(1, samples.length, rate);
+    const data = src.buffer.getChannelData(0);
+    for (let i = 0; i < samples.length; i++) data[i] = samples[i] * level;
+    p.pan.setValueAtTime(clamp(pan, -0.9, 0.9), now);
+    p.pan.linearRampToValueAtTime(clamp(end, -0.9, 0.9), now + src.buffer.duration);
+    src.connect(p);
+    p.connect(master);
+    p.connect(echo);
+    voices.add(src);
+    src.onended = () => voices.delete(src);
+    src.start();
+  }
+  // Band-limited rustle. The moving upper edge follows the rush of water or air.
+  function wash(seconds, edge, attack, beats = 0) {
+    const a = new Float32Array(Math.ceil(rate * seconds));
+    let lo = 0, hi = 0;
+    for (let i = 0; i < a.length; i++) {
+      const t = i / rate, u = t / seconds;
+      const env = smooth(0, attack, u) * (1 - smooth(attack, 1, u));
+      hi += edge * (1.2 - u) * (R() * 2 - 1 - hi);
+      lo += 0.021 * (hi - lo);
+      a[i] = (hi - lo) * env * (beats ? 0.55 + 0.45 * Math.sin(turn * t * beats) : 1);
+    }
+    return a;
+  }
+  // Air pockets in a breaking ripple ring briefly, rising as each bubble shrinks.
+  function splash(pan, depth, size, swell = false) {
+    const seconds = swell ? 1.2 + R() : 0.4 + 0.3 * R();
+    const a = wash(seconds, 0.13 + 0.12 * depth, swell ? 0.35 : 0.04);
+    for (let i = 0; i < a.length; i++) {
+      const u = i / a.length;
+      a[i] *= (swell ? 1.15 : 0.57) * (0.55 + noise(u * 15, pan, 72));
+    }
+    for (let k = 0; k < (swell ? 157 : 46); k++) {
+      const u = swell ? (R() + R()) * 0.4 : 0.05 + R() ** 1.7 * 0.7;
+      const start = Math.floor(u * a.length);
+      const hz = (k ? 305 + 2050 * R() ** 2 : 170 + 85 * R()) / size;
+      const life = 0.009 + 18 / hz;
+      const amp = k ? (0.11 + R() ** 2 * 0.38) * (1 - u) : 0.76;
+      for (let i = 0; i < rate * life && i + start < a.length; i++) {
+        const t = i / rate, x = t / life;
+        a[start + i] += amp * Math.sin(turn * hz * t * (1 + 0.28 * x)) * smooth(0, 0.08, x) * (1 - x) ** 3;
+      }
+    }
+    play(a, pan, swell ? 0.085 : (0.15 + 0.17 * depth) * size);
+  }
+  function cricket(night) {
+    const hz = 3150 + 800 * R(), pulse = 0.022 + R() * 0.014;
+    const a = new Float32Array(Math.ceil((4 + Math.floor(6 * R())) * pulse * rate));
+    for (let i = 0; i < a.length; i++) {
+      const t = i / rate, x = (t / pulse) % 1;
+      a[i] = Math.sin(turn * hz * (t + 0.00023 * x * x)) * Math.sin(Math.PI * x) ** 4;
+    }
+    play(a, R() < 0.5 ? -0.73 : 0.55, night * (0.006 + 0.010 * R()));
+  }
+  function active() { return listening && !document.hidden && ac.state === 'running'; }
+  function mixLevel() {
+    if (listening && !document.hidden) master.gain.setTargetAtTime([0.32, 0.66, 1][volume], ac.currentTime, 0.065);
+  }
+  function sync() {
+    clearTimeout(timer);
+    const now = ac.currentTime;
+    if (listening && !document.hidden) {
+      // A suspended delay would otherwise replay the last splash on returning to the tab.
+      echo?.disconnect();
+      echo = ac.createDelay();
+      echo.delayTime.value = 0.167;
+      echo.connect(bank);
+      ac.resume().catch(() => { listening = false; sync(); say('SOUND UNAVAILABLE'); });
+      mixLevel();
+      air = lap = chirr = water = sky = now;
+    } else {
+      const fade = document.hidden ? 0 : 0.05;
+      if (fade) master.gain.setTargetAtTime(0, now, fade / 8);
+      else master.gain.setValueAtTime(0, now);
+      for (const src of voices) src.stop(now + fade);
+      const sleep = () => ac.suspend().catch(() => {});
+      if (fade) timer = setTimeout(sleep, 240);
+      else sleep();
+    }
+  }
+  return {
+    sync, mixLevel,
+    tick(night) {
+      if (!active()) return;
+      const t = ac.currentTime;
+      // Overlap fresh washes instead of looping a recognisable stretch of shore.
+      if (t >= air) {
+        air = t + 1.45 + R() * 0.4;
+        for (const p of [-0.7, 0.7]) play(wash(4.3, 0.082, 0.41), p, 0.135 + 0.07 * R());
+      }
+      if (t >= lap) {
+        lap = t + 0.47 + R() * 1.24;
+        side *= -1;
+        splash(side * R() * 0.8, 0.8, 0.65 + 0.6 * R(), true);
+      }
+      if (t >= chirr) {
+        chirr = t + 0.39 + R() ** 2 * 3.1;
+        if (night > 0.3) cricket(night);
+      }
+    },
+    ripple(x, depth, kind) {
+      if (!active() || ac.currentTime < water) return;
+      const wake = kind === 'wake';
+      if (wake && (R() < 0.65 || x < 0 || x > W)) return;
+      // Thin out tap bursts, but never let a fish or the boat swallow the next tap.
+      if (kind === 'tap') water = ac.currentTime + 0.12;
+      const size = wake ? 0.45 : kind === 'fish' ? 0.65 : 1;
+      splash(x / W * 1.6 - 0.8, wake ? 0 : depth, size * (0.9 + 0.25 * R()));
+    },
+    pass(x, vx, life, kind, tapped) {
+      if (!active() || ac.currentTime < sky) return;
+      if (tapped) sky = ac.currentTime + 0.32;
+      const pan = x / W * 1.6 - 0.8, bird = kind === 'flock';
+      const a = wash(life, bird ? 0.18 : 0.24, 0.23, bird ? 3 : 0);
+      if (!bird) {
+        // A hint of whistle falling away with the tail.
+        let y = 0, dy = 0;
+        for (let i = 0; i < a.length; i++) {
+          const f = 0.52 - 0.36 * i / a.length;
+          dy = 0.974 * dy + f * (a[i] - y);
+          y += f * dy;
+          a[i] = a[i] * 0.34 + y * 0.32;
+        }
+      }
+      play(a, pan, tapped ? 0.13 : 0.055, pan + vx * life / W * 1.6);
+    },
+  };
+}
+function toggleSound() {
+  try {
+    if (!shore) shore = makeShore(new AudioContext());
+    listening = !listening;
+    shore.sync();
+    say(listening ? 'SOUND ON' : 'SOUND OFF');
+  } catch { listening = false; say('SOUND UNAVAILABLE'); }
+}
+document.addEventListener('visibilitychange', () => shore?.sync());
 
 /* ───────────── HUD (3×5 pixel font) ───────────── */
 const FONT = {
@@ -839,6 +1004,8 @@ const act = {
     speedIdx = wrap ? (n + SPEEDS.length) % SPEEDS.length : clamp(n, 0, SPEEDS.length - 1);
     live = false; paused = false; say('TIME x' + SPEEDS[speedIdx]);
   },
+  sound: toggleSound,
+  volume: () => { volume = (volume + 1) % levels.length; shore?.mixLevel(); say('VOLUME ' + levels[volume]); },
   pause: () => { paused = !paused; live = false; say(paused ? 'TIME PAUSED' : 'TIME FLOWING'); },
   live: () => { live = !live; paused = false; say(live ? 'LIVE CLOCK' : 'FREE TIME'); },
   aurora: () => { auroraOn = !auroraOn; say(auroraOn ? 'AURORA ON' : 'AURORA OFF'); },
@@ -855,6 +1022,8 @@ const HELP = [ // [key, description (text or live state), tap action]
   ['LEFT/RIGHT', 'SCRUB TIME'],
   ['UP/DOWN', () => 'TIME SPEED x' + SPEEDS[speedIdx], () => act.speed(1, true)],
   ['SPACE', () => (paused ? 'RESUME TIME' : 'PAUSE TIME'), act.pause],
+  ['M', () => 'SOUND ' + (listening ? 'ON' : 'OFF'), act.sound],
+  ['V', () => 'VOLUME ' + levels[volume], act.volume],
   ['L', () => 'LIVE CLOCK ' + (live ? 'ON' : 'OFF'), act.live],
   ['A', () => 'AURORA ' + (auroraOn ? 'ON' : 'OFF'), act.aurora],
   ['C', () => CLOUD_NAMES[cloudLevel], act.clouds],
@@ -894,7 +1063,10 @@ function drawHUD() {
     const hh = Math.floor(hour), mm = Math.floor((hour - hh) * 60);
     const s = (live ? 'LIVE' : paused ? 'PAUSED' : 'x' + SPEEDS[speedIdx]) + '  ' + String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
     textS(s, W - s.length * 4 - 3 - inset.r, H - 8 - inset.b, INK, a);
-    if (!showHelp) textS(TOUCH ? '?  HELP' : 'H  HELP', 4 + inset.l, H - 8 - inset.b, INK, a * 0.85);
+    if (!showHelp) {
+      const hint = TOUCH ? '?  HELP / SOUND' : 'H  HELP   M  SOUND ' + (listening ? 'ON' : 'OFF');
+      textS(hint, 4 + inset.l, H - 8 - inset.b, INK, a * 0.85);
+    }
   }
   if (showHelp) drawHelp();
   if (toast && now < toast.until) {
@@ -918,9 +1090,10 @@ function frame(ms) {
   const sun = body((hour - 5.9) / 12.5), moon = body((((hour - 18.6) % 24) + 24) % 24 / 12);
 
   if (t > nextMeteor) { nextMeteor = t + 2.5 + Math.random() * 9; if (P.stars > 0.5) spawnMeteor(Math.random() * W, Math.random() * HZ * 0.5, Math.random() < 0.12); }
-  if (t > nextFish) { nextFish = t + 1.5 + Math.random() * 5; addRipple(Math.random() * W, HZ + 4 + Math.random() * (lakeH - 8), 8 + Math.random() * 8); }
+  if (t > nextFish) { nextFish = t + 1.5 + Math.random() * 5; addRipple(Math.random() * W, HZ + 4 + Math.random() * (lakeH - 8), 8 + Math.random() * 8, 'fish'); }
   if (t > nextBirds) { nextBirds = t + 14 + Math.random() * 30; if (P.night < 0.5) spawnFlock(); }
 
+  shore?.tick(P.night);
   renderSky(P, t, sun, moon);
   drawStars(P, t);
   drawMeteors(P, dt);
@@ -974,7 +1147,8 @@ addEventListener('keydown', e => {
     case 'ArrowDown': act.speed(-1); e.preventDefault(); return;
     case ' ': act.pause(); e.preventDefault(); return;
   }
-  const fn = { l: act.live, a: act.aurora, c: act.clouds, n: act.world, f: act.full, w: act.wallpaper, h: act.help, '?': act.help }[e.key.toLowerCase()];
+  if (e.repeat && /^[mv]$/i.test(e.key)) return;
+  const fn = { m: act.sound, v: act.volume, l: act.live, a: act.aurora, c: act.clouds, n: act.world, f: act.full, w: act.wallpaper, h: act.help, '?': act.help }[e.key.toLowerCase()];
   if (fn) fn();
 });
 addEventListener('keyup', e => {
@@ -1000,9 +1174,9 @@ cv.addEventListener('pointerup', e => {
   if (!wasClick) return;
   const [x, y] = toArt(e);
   if (showHelp && helpTap(x, y)) return;
-  if (y >= H - 12 - inset.b && x < 36 + inset.l) act.help();
+  if (y >= H - 12 - inset.b && x < (TOUCH ? 68 : 36) + inset.l) act.help();
   else if (y >= HZ) addRipple(x, y, 18 + Math.random() * 8);
-  else if (curP && curP.stars > 0.25) spawnMeteor(x, y, Math.random() < 0.3);
+  else if (curP && curP.stars > 0.25) spawnMeteor(x, y, Math.random() < 0.3, true);
   else spawnFlock(x, y);
 });
 cv.addEventListener('pointercancel', () => { drag = null; });
