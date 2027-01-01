@@ -538,22 +538,43 @@ function drawMoon(m, P) {
   }
 }
 
+// Clouds only drift sideways, so both noise fields are cached per world column (one per art pixel) in a ring
+// of W + 2 columns, and each pixel interpolates between its two neighbouring columns. A column is computed
+// only as it drifts into view, about every 0.8 s; a jump in time recomputes just the columns it reveals.
+// Cache: 2 x (W + 2) x 0.74 HZ floats, 206 KB at 320 x 180 and 822 KB at rows=330, less than the ImageData.
+let clA = null, clB = null, clKey = '', clLo = 0, clHi = -1;
 function drawClouds(P, t) {
   if (!cloudLevel) return;
   const th = cloudLevel === 1 ? 0.6 : 0.47;
   const y0 = (HZ * 0.04) | 0, y1 = (HZ * 0.78) | 0, drift = t * 0.018, cs = (seed % 997) + 300;
-  for (let y = y0; y < y1; y++) {
+  const NC = W + 2, key = W + ',' + HZ + ',' + cs; // everything the cached values depend on
+  if (key !== clKey) {
+    clKey = key; clLo = 0; clHi = -1;
+    if (!clA || clA.length !== NC * (y1 - y0)) { clA = new Float32Array(NC * (y1 - y0)); clB = new Float32Array(NC * (y1 - y0)); }
+  }
+  const A = clA, B = clB, base = drift / 0.014, b0 = Math.floor(base), f = base - b0;
+  for (let w = b0; w <= b0 + W; w++) {
+    if (w >= clLo && w <= clHi) continue;
+    const nx = w * 0.014;
+    for (let y = y0, o = ((w % NC) + NC) % NC; y < y1; y++, o += NC) {
+      const ny = y * 0.065;
+      A[o] = fbm(nx, ny, cs, 4); B[o] = fbm(nx, ny - 0.18, cs, 4);
+    }
+  }
+  clLo = b0; clHi = b0 + W;
+  const s0 = ((b0 % NC) + NC) % NC;
+  for (let y = y0, r = 0; y < y1; y++, r += NC) {
     const mask = smooth(y0, y0 + HZ * 0.18, y) * (1 - smooth(y1 - HZ * 0.25, y1, y));
     if (mask <= 0) continue;
-    for (let x = 0; x < W; x++) {
-      const nx = x * 0.014 + drift, ny = y * 0.065;
-      const n = fbm(nx, ny, cs, 4);
+    for (let x = 0, s = s0; x < W; x++) {
+      const i = r + s; s = s + 1 === NC ? 0 : s + 1;
+      const j = r + s, n = A[i] + (A[j] - A[i]) * f;
       const dens = smooth(th, th + 0.15, n) * mask;
       if (dens < 0.04) continue;
-      const lit = clamp(0.55 + (n - fbm(nx, ny - 0.18, cs, 4)) * 7, 0, 1); // denser than above = top edge = lit
-      const bv = bay(x, y);
-      const q = Math.floor(dens * 3 + bv) / 3;
-      if (q > 0) blend(x, y, lit > bv ? P.cloudL : P.cloudS, q);
+      const bv = bay(x, y), q = Math.floor(dens * 3 + bv) / 3;
+      if (q <= 0) continue;
+      const lit = clamp(0.55 + (n - B[i] - (B[j] - B[i]) * f) * 7, 0, 1); // denser than above = top edge = lit
+      blend(x, y, lit > bv ? P.cloudL : P.cloudS, q);
     }
   }
 }
